@@ -1,295 +1,203 @@
-
-"""Cmd to run this script: streamlit run app.py"""
-
-# Imports
+"""Streamlit dashboard for the trained molecular solubility GNN.
+Run: streamlit run app.py
+"""
 from pathlib import Path
+import json
+
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+import torch
+from rdkit import Chem
+from rdkit.Chem import Draw, Descriptors
+
+from model import MolecularGNN
+from utils import smiles_to_graph, collate_graphs, graph_batch_to_device
+
+ROOT = Path(__file__).resolve().parent
+ARTIFACTS = ROOT / "artifacts"
+CHECKPOINT = ARTIFACTS / "gnn_model.pt"
+PREDICTIONS = ARTIFACTS / "predictions.csv"
+METRICS = ARTIFACTS / "metrics.json"
+TARGET_COL = "measured log solubility in mols per litre"
+PRED_COL = "gnn_predicted_log_solubility"
+ESOL_COL = "ESOL predicted log solubility in mols per litre"
+MW_COL = "Molecular Weight"
+ID_COL = "Compound ID"
+
+st.set_page_config(page_title="Molecular GNN Explorer", layout="wide")
+st.title("Molecular GNN Solubility Explorer")
+st.caption("Structure-based predictions of aqueous solubility (log S), model evaluation, and molecule-level exploration.")
 
 
-## Page setup
-st.set_page_config(
-    page_title="Molecular Solubility Explorer",
-    layout="wide"
-)
-
-st.html("""
-<style>
-[data-testid="stMainBlockContainer"] {
-    padding-top: 2rem !important;
-}
-</style>
-""")
-
-st.title("Molecular Solubility Explorer")
-st.caption(
-    "Explore molecular properties and their relationship "
-    "with measured and predicted solubility."
-)
+def show_setup_help():
+    st.error("Trained model artifacts are missing. Run `python train.py` first.")
+    st.code("python train.py\nstreamlit run app.py", language="powershell")
+    st.write("Expected files: `artifacts/gnn_model.pt`, `artifacts/predictions.csv`, and `artifacts/metrics.json`.")
 
 
-## Data loading
-@st.cache_data
-def load_data():
-    path = Path(__file__).with_name("delaney-processed.csv")
-    return pd.read_csv(path)
+@st.cache_resource
+def load_model(checkpoint_path: str):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    config = checkpoint.get("model_config", {})
+    model = MolecularGNN(
+        atom_feature_dim=config.get("atom_feature_dim", 27),
+        bond_feature_dim=config.get("bond_feature_dim", 4),
+        hidden_dim=config.get("hidden_dim", 64),
+        num_layers=config.get("num_layers", 3),
+        dropout=config.get("dropout", 0.15),
+    ).to(device)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.eval()
+    return model, device, checkpoint
 
 
-df = load_data()
-
-# Clean column names in case the CSV contains extra spaces
-df.columns = df.columns.str.strip()
-
-# Convert numerical columns to numeric values
-numeric_columns = [
-    "ESOL predicted log solubility in mols per litre",
-    "Minimum Degree",
-    "Molecular Weight",
-    "Number of H-Bond Donors",
-    "Number of Rings",
-    "Number of Rotatable Bonds",
-    "Polar Surface Area",
-    "measured log solubility in mols per litre"
-]
-
-for col in numeric_columns:
-    df[col] = pd.to_numeric(df[col], errors="coerce")
-
-# Remove rows without the main values needed for visualization
-df = df.dropna(
-    subset=[
-        "Compound ID",
-        "Molecular Weight",
-        "ESOL predicted log solubility in mols per litre",
-        "measured log solubility in mols per litre"
-    ]
-)
+def predict_smiles(smiles: str, model, device):
+    graph = smiles_to_graph(smiles, target=None, compound_id="new molecule")
+    if graph is None:
+        return None
+    batch = collate_graphs([graph])
+    batch = graph_batch_to_device(batch, device)
+    with torch.no_grad():
+        pred = model(batch["x"], batch["edge_index"], batch["edge_attr"], batch["graph_index"], batch["num_graphs"])
+    return float(pred.item())
 
 
-## Column names for easier use
-predicted = "ESOL predicted log solubility in mols per litre"
-measured = "measured log solubility in mols per litre"
-weight = "Molecular Weight"
-rings = "Number of Rings"
-donors = "Number of H-Bond Donors"
-rotatable = "Number of Rotatable Bonds"
-surface = "Polar Surface Area"
-
-
-## Input widgets (on sidebar)
-
-st.sidebar.header("Data filters")
-
-# Filter by molecular weight
-min_weight = float(df[weight].min())
-max_weight = float(df[weight].max())
-
-weight_range = st.sidebar.slider(
-    "Molecular Weight",
-    min_value=min_weight,
-    max_value=max_weight,
-    value=(min_weight, max_weight)
-)
-
-# Filter by number of rings
-ring_values = sorted(df[rings].dropna().unique())
-
-selected_rings = st.sidebar.multiselect(
-    "Number of Rings",
-    ring_values,
-    default=ring_values
-)
-
-# Filter by number of H-bond donors
-donor_values = sorted(df[donors].dropna().unique())
-
-selected_donors = st.sidebar.multiselect(
-    "Number of H-Bond Donors",
-    donor_values,
-    default=donor_values
-)
-
-
-## Data filtering
-
-filtered = df[
-    df[weight].between(weight_range[0], weight_range[1])
-    & df[rings].isin(selected_rings)
-    & df[donors].isin(selected_donors)
-]
-
-if filtered.empty:
-    st.warning("No compounds match the selected filters.")
+if not (CHECKPOINT.exists() and PREDICTIONS.exists() and METRICS.exists()):
+    show_setup_help()
     st.stop()
 
+model, device, checkpoint = load_model(str(CHECKPOINT))
+pred_df = pd.read_csv(PREDICTIONS)
+with METRICS.open("r", encoding="utf-8") as f:
+    metrics = json.load(f)
 
-## Overview
+# Clean up and ensure numeric columns are numeric.
+for col in [TARGET_COL, PRED_COL, ESOL_COL, MW_COL, "prediction_error", "absolute_error"]:
+    if col in pred_df.columns:
+        pred_df[col] = pd.to_numeric(pred_df[col], errors="coerce")
 
-st.header("Overview")
+# Sidebar controls
+st.sidebar.header("Dashboard filters")
+splits = [s for s in ["test", "validation", "train", "all"] if "split" in pred_df.columns]
+selected_split = st.sidebar.selectbox("Dataset split", splits, index=0 if "test" in splits else splits.index("all"))
+if selected_split == "all" or "split" not in pred_df.columns:
+    filtered = pred_df.copy()
+else:
+    filtered = pred_df[pred_df["split"] == selected_split].copy()
 
-st.caption(
-    f"{len(filtered):,} compounds displayed"
-)
+if filtered.empty:
+    st.warning("No rows available for this selection.")
+    st.stop()
 
-# Calculate metrics
-avg_weight = filtered[weight].mean()
-avg_solubility = filtered[measured].mean()
-avg_predicted = filtered[predicted].mean()
-avg_difference = (filtered[measured] - filtered[predicted]).abs().mean()
+# Overview metrics: prefer selected split's metrics where available.
+metric_set = metrics.get(selected_split, {}) if selected_split != "all" else metrics.get("test", {})
+if not metric_set:
+    metric_set = metrics.get("test", {})
 
-# Display metrics
 col1, col2, col3, col4 = st.columns(4)
+col1.metric("RMSE (log S)", f"{metric_set.get('rmse', float('nan')):.3f}")
+col2.metric("MAE (log S)", f"{metric_set.get('mae', float('nan')):.3f}")
+col3.metric("R²", f"{metric_set.get('r2', float('nan')):.3f}")
+col4.metric("Molecules shown", f"{len(filtered):,}")
+st.caption(f"Showing **{selected_split}** split · checkpoint selected at epoch {metrics.get('best_epoch', checkpoint.get('best_epoch', 'n/a'))} · device: {device}")
 
-col1.metric(
-    "Total compounds",
-    f"{len(filtered):,}"
-)
-
-col2.metric(
-    "Avg. molecular weight",
-    f"{avg_weight:.2f} g/mol"
-)
-
-col3.metric(
-    "Avg. measured solubility",
-    f"{avg_solubility:.2f}"
-)
-
-col4.metric(
-    "Mean absolute prediction error",
-    f"{avg_difference:.2f}"
-)
-
-
-## Charts
-
-# Graph 1: Molecular Weight vs Measured Solubility
-scatter_weight = px.scatter(
-    filtered,
-    x=weight,
-    y=measured,
-    color=rings,
-    hover_name="Compound ID",
-    hover_data=[
-        predicted,
-        donors,
-        rotatable,
-        surface
-    ],
-    title="Molecular Weight vs Measured Solubility",
-    labels={
-        weight: "Molecular Weight (g/mol)",
-        measured: "Measured Log Solubility (mol/L)",
-        rings: "Number of Rings"
-    },
-    color_continuous_scale="Viridis",
-    render_mode="svg"
-)
-
-
-# Graph 2: Predicted vs Measured Solubility
-scatter_prediction = px.scatter(
-    filtered,
-    x=predicted,
-    y=measured,
-    hover_name="Compound ID",
-    hover_data=[
-        weight,
-        rings,
-        donors,
-        surface
-    ],
-    title="Predicted vs Measured Solubility",
-    labels={
-        predicted: "ESOL Predicted Log Solubility (mol/L)",
-        measured: "Measured Log Solubility (mol/L)"
-    },
-    render_mode="svg"
-)
-
-# Add reference line (perfect prediction)
-min_value = min(
-    filtered[predicted].min(),
-    filtered[measured].min()
-)
-
-max_value = max(
-    filtered[predicted].max(),
-    filtered[measured].max()
-)
-
-scatter_prediction.add_shape(
-    type="line",
-    x0=min_value,
-    y0=min_value,
-    x1=max_value,
-    y1=max_value,
-    line=dict(
-        color="red",
-        dash="dash"
+# Graph 1: predicted vs measured parity plot.
+if TARGET_COL in filtered.columns and PRED_COL in filtered.columns:
+    parity = px.scatter(
+        filtered, x=TARGET_COL, y=PRED_COL, color="split" if "split" in filtered.columns else None,
+        hover_name=ID_COL if ID_COL in filtered.columns else None,
+        hover_data=[c for c in [MW_COL, "prediction_error", "absolute_error", "smiles"] if c in filtered.columns],
+        title="GNN Predicted vs Measured Solubility",
+        labels={TARGET_COL: "Measured log S (mol/L)", PRED_COL: "GNN predicted log S (mol/L)"}
     )
-)
+    bounds = [filtered[TARGET_COL].min(), filtered[TARGET_COL].max(), filtered[PRED_COL].min(), filtered[PRED_COL].max()]
+    low, high = min(bounds), max(bounds)
+    parity.add_shape(type="line", x0=low, y0=low, x1=high, y1=high, line=dict(color="gray", dash="dash"))
+    parity.update_layout(height=430)
+    st.plotly_chart(parity, use_container_width=True)
+else:
+    st.info("Prediction or target columns are missing from predictions.csv.")
 
-
-# Graph 3: Average solubility by number of rings
-ring_summary = (
-    filtered.groupby(rings)[measured]
-    .mean()
-    .reset_index(name="Average Solubility")
-)
-
-bar_chart = px.bar(
-    ring_summary,
-    x=rings,
-    y="Average Solubility",
-    title="Average Measured Solubility by Number of Rings",
-    labels={
-        rings: "Number of Rings",
-        "Average Solubility": "Average Log Solubility (mol/L)"
-    },
-    color="Average Solubility",
-    color_continuous_scale="Viridis"
-)
-
-
-## Chart layout
-
-for chart in [
-    scatter_weight,
-    scatter_prediction,
-    bar_chart
-]:
-    chart.update_layout(
-        height=380,
-        margin=dict(l=10, r=10, t=80, b=40),
-        legend=dict(
-            orientation="h",
-            y=1.12,
-            x=0
-        ),
-        legend_title_text=""
+# Graph 2: residuals against measured values.
+if TARGET_COL in filtered.columns and "prediction_error" in filtered.columns:
+    residual = px.scatter(
+        filtered, x=TARGET_COL, y="prediction_error", color="split" if "split" in filtered.columns else None,
+        hover_name=ID_COL if ID_COL in filtered.columns else None,
+        hover_data=[c for c in [MW_COL, PRED_COL, "absolute_error", "smiles"] if c in filtered.columns],
+        title="Prediction Residuals",
+        labels={TARGET_COL: "Measured log S (mol/L)", "prediction_error": "Prediction error (predicted − measured)"}
     )
+    residual.add_hline(y=0, line_dash="dash", line_color="gray")
+    residual.update_layout(height=430)
+    st.plotly_chart(residual, use_container_width=True)
 
+# Graph 3: errors against molecular weight, colored by error.
+if MW_COL in filtered.columns and "absolute_error" in filtered.columns:
+    error_prop = px.scatter(
+        filtered, x=MW_COL, y="absolute_error", color="absolute_error",
+        hover_name=ID_COL if ID_COL in filtered.columns else None,
+        hover_data=[c for c in [TARGET_COL, PRED_COL, "smiles"] if c in filtered.columns],
+        title="Prediction Error vs Molecular Weight",
+        labels={MW_COL: "Molecular weight (g/mol)", "absolute_error": "Absolute prediction error (log S)"},
+        color_continuous_scale="Viridis"
+    )
+    error_prop.update_layout(height=430)
+    st.plotly_chart(error_prop, use_container_width=True)
 
-## Display charts
+# Molecule-level explorer
+st.header("Individual Molecule Explorer")
+if ID_COL in pred_df.columns:
+    options = pred_df[ID_COL].astype(str).tolist()
+    chosen = st.selectbox("Choose a molecule from the dataset", options)
+    row = pred_df[pred_df[ID_COL].astype(str) == chosen].iloc[0]
+    left, right = st.columns([1, 2])
+    with left:
+        smiles = str(row.get("smiles", ""))
+        mol = Chem.MolFromSmiles(smiles) if smiles else None
+        if mol is not None:
+            st.image(Draw.MolToImage(mol, size=(400, 300)), caption=chosen)
+        else:
+            st.warning("No valid molecular structure available for this compound.")
+    with right:
+        st.metric("Measured log S", f"{row[TARGET_COL]:.3f}" if TARGET_COL in row and pd.notna(row[TARGET_COL]) else "N/A")
+        st.metric("GNN predicted log S", f"{row[PRED_COL]:.3f}" if PRED_COL in row and pd.notna(row[PRED_COL]) else "N/A")
+        if "prediction_error" in row and pd.notna(row["prediction_error"]):
+            st.metric("Prediction error (predicted − measured)", f"{row['prediction_error']:+.3f}")
+        if ESOL_COL in row and pd.notna(row[ESOL_COL]):
+            st.metric("Original ESOL prediction", f"{row[ESOL_COL]:.3f}")
+        if smiles:
+            st.code(smiles, language="text")
 
-left, middle, right = st.columns(3)
+# # Predict for a molecule not in the dataset
+# st.header("Predict a New Molecule")
+# new_smiles = st.text_input("Enter a SMILES string", placeholder="e.g. c1ccccc1O (phenol)")
+# if st.button("Predict solubility", type="primary"):
+#     if not new_smiles.strip():
+#         st.warning("Enter a SMILES string first.")
+#     else:
+#         mol = Chem.MolFromSmiles(new_smiles.strip())
+#         if mol is None:
+#             st.error("This SMILES could not be parsed. Please check the input.")
+#         else:
+#             result = predict_smiles(new_smiles.strip(), model, device)
+#             if result is not None:
+#                 st.success(f"Predicted log solubility: **{result:.3f} mol/L (log S)**")
+#                 st.image(Draw.MolToImage(mol, size=(450, 320)), caption="Input molecule")
+#                 st.caption("This is a model prediction, not an experimentally measured value. Predictions may be less reliable for structures unlike the training molecules.")
 
-left.plotly_chart(
-    scatter_weight,
-    width="stretch"
-)
+# # Raw table
+# st.header("Prediction Data")
+# columns_to_show = [c for c in [ID_COL, "smiles", TARGET_COL, PRED_COL, "prediction_error", "absolute_error", "split", MW_COL, ESOL_COL] if c in filtered.columns]
+# st.dataframe(filtered[columns_to_show], use_container_width=True, hide_index=True)
 
-middle.plotly_chart(
-    scatter_prediction,
-    width="stretch"
-)
-
-right.plotly_chart(
-    bar_chart,
-    width="stretch"
-)
-
-
-
+# with st.expander("Training history"):
+#     history = metrics.get("training_history", [])
+#     if history:
+#         history_df = pd.DataFrame(history)
+#         hist_fig = px.line(history_df, x="epoch", y=["train_loss", "validation_loss"], title="Training and validation MSE")
+#         st.plotly_chart(hist_fig, use_container_width=True)
+#     else:
+#         st.write("Training history was not saved in metrics.json.")
