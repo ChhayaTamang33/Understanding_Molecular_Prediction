@@ -147,29 +147,314 @@ if MW_COL in filtered.columns and "absolute_error" in filtered.columns:
     error_prop.update_layout(height=430)
     st.plotly_chart(error_prop, use_container_width=True)
 
+
 # Molecule-level explorer
-st.header("Individual Molecule Explorer")
-if ID_COL in pred_df.columns:
-    options = pred_df[ID_COL].astype(str).tolist()
-    chosen = st.selectbox("Choose a molecule from the dataset", options)
-    row = pred_df[pred_df[ID_COL].astype(str) == chosen].iloc[0]
-    left, right = st.columns([1, 2])
-    with left:
-        smiles = str(row.get("smiles", ""))
-        mol = Chem.MolFromSmiles(smiles) if smiles else None
-        if mol is not None:
-            st.image(Draw.MolToImage(mol, size=(400, 300)), caption=chosen)
+st.header("Individual Molecule Investigation")
+
+# Use test molecules for scientific evaluation by default.
+analysis_df = pred_df.copy()
+if "split" in analysis_df.columns:
+    analysis_df = analysis_df[analysis_df["split"] == "test"].copy()
+
+# Ensure errors are available.
+if "prediction_error" not in analysis_df.columns:
+    if TARGET_COL in analysis_df.columns and PRED_COL in analysis_df.columns:
+        analysis_df["prediction_error"] = (
+            analysis_df[PRED_COL] - analysis_df[TARGET_COL]
+        )
+
+if "absolute_error" not in analysis_df.columns:
+    if "prediction_error" in analysis_df.columns:
+        analysis_df["absolute_error"] = analysis_df["prediction_error"].abs()
+
+analysis_df = analysis_df.dropna(subset=["absolute_error"]).copy()
+
+if not analysis_df.empty:
+
+    # ---------------------------------------------------------
+    # Best and worst predictions
+    # ---------------------------------------------------------
+    st.subheader("Where does the model perform well and poorly?")
+
+    best_molecules = analysis_df.nsmallest(5, "absolute_error")
+    worst_molecules = analysis_df.nlargest(5, "absolute_error")
+
+    best_col, worst_col = st.columns(2)
+
+    display_columns = [
+        ID_COL,
+        TARGET_COL,
+        PRED_COL,
+        "prediction_error",
+        "absolute_error"
+    ]
+    display_columns = [
+        c for c in display_columns if c in analysis_df.columns
+    ]
+
+    with best_col:
+        st.markdown("#### Most accurate predictions")
+        st.dataframe(
+            best_molecules[display_columns],
+            hide_index=True,
+            use_container_width=True
+        )
+
+    with worst_col:
+        st.markdown("#### Least accurate predictions")
+        st.dataframe(
+            worst_molecules[display_columns],
+            hide_index=True,
+            use_container_width=True
+        )
+
+    # ---------------------------------------------------------
+    # Molecule selector
+    # ---------------------------------------------------------
+    st.subheader("Investigate an individual molecule")
+
+    sorted_molecules = analysis_df.sort_values(
+        "absolute_error", ascending=False
+    )
+
+    molecule_options = sorted_molecules[ID_COL].astype(str).tolist()
+
+    selected_molecule = st.selectbox(
+        "Select a molecule (ordered from largest to smallest prediction error)",
+        molecule_options,
+        key="single_molecule_selector"
+    )
+
+    selected_row = analysis_df[
+        analysis_df[ID_COL].astype(str) == selected_molecule
+    ].iloc[0]
+
+    mol_col, metrics_col = st.columns([1, 2])
+
+    with mol_col:
+        selected_smiles = str(selected_row.get("smiles", ""))
+        selected_mol = Chem.MolFromSmiles(selected_smiles)
+
+        if selected_mol is not None:
+            st.image(
+                Draw.MolToImage(selected_mol, size=(500, 400)),
+                caption=selected_molecule
+            )
         else:
-            st.warning("No valid molecular structure available for this compound.")
-    with right:
-        st.metric("Measured log S", f"{row[TARGET_COL]:.3f}" if TARGET_COL in row and pd.notna(row[TARGET_COL]) else "N/A")
-        st.metric("GNN predicted log S", f"{row[PRED_COL]:.3f}" if PRED_COL in row and pd.notna(row[PRED_COL]) else "N/A")
-        if "prediction_error" in row and pd.notna(row["prediction_error"]):
-            st.metric("Prediction error (predicted − measured)", f"{row['prediction_error']:+.3f}")
-        if ESOL_COL in row and pd.notna(row[ESOL_COL]):
-            st.metric("Original ESOL prediction", f"{row[ESOL_COL]:.3f}")
-        if smiles:
-            st.code(smiles, language="text")
+            st.warning("Molecular structure could not be generated.")
+
+    with metrics_col:
+        metric_a, metric_b, metric_c = st.columns(3)
+
+        measured = selected_row.get(TARGET_COL, np.nan)
+        predicted = selected_row.get(PRED_COL, np.nan)
+        error = selected_row.get("prediction_error", np.nan)
+        abs_error = selected_row.get("absolute_error", np.nan)
+
+        metric_a.metric(
+            "Measured log S",
+            f"{measured:.3f}" if pd.notna(measured) else "N/A"
+        )
+
+        metric_b.metric(
+            "GNN predicted log S",
+            f"{predicted:.3f}" if pd.notna(predicted) else "N/A"
+        )
+
+        metric_c.metric(
+            "Absolute error",
+            f"{abs_error:.3f}" if pd.notna(abs_error) else "N/A"
+        )
+
+        st.markdown("#### Prediction comparison")
+
+        if pd.notna(measured) and pd.notna(predicted):
+            comparison_df = pd.DataFrame({
+                "Prediction source": ["Measured", "GNN", "ESOL"],
+                "Log solubility": [
+                    measured,
+                    predicted,
+                    selected_row.get(ESOL_COL, np.nan)
+                ]
+            })
+
+            comparison_df = comparison_df.dropna()
+
+            comparison_fig = px.bar(
+                comparison_df,
+                x="Prediction source",
+                y="Log solubility",
+                title="Measured and predicted solubility"
+            )
+
+            comparison_fig.update_layout(height=350)
+            st.plotly_chart(comparison_fig, use_container_width=True)
+
+        st.markdown("#### Molecular properties")
+
+        property_cols = [
+            "Molecular Weight",
+            "Number of H-Bond Donors",
+            "Number of Rings",
+            "Number of Rotatable Bonds",
+            "Polar Surface Area",
+            "Minimum Degree"
+        ]
+
+        available_properties = [
+            c for c in property_cols if c in analysis_df.columns
+        ]
+
+        properties = {
+            c: selected_row[c]
+            for c in available_properties
+        }
+
+        st.dataframe(
+            pd.DataFrame([properties]),
+            hide_index=True,
+            use_container_width=True
+        )
+
+        if selected_smiles:
+            st.markdown("**SMILES representation**")
+            st.code(selected_smiles, language="text")
+
+        st.caption(
+            f"Signed error (GNN − measured): "
+            f"{error:+.3f}" if pd.notna(error) else "Error unavailable"
+        )
+
+    # ---------------------------------------------------------
+    # Compare two molecules
+    # ---------------------------------------------------------
+    st.divider()
+    st.subheader("Compare two molecules")
+
+    compare_col1, compare_col2 = st.columns(2)
+
+    with compare_col1:
+        molecule_a = st.selectbox(
+            "Molecule A",
+            analysis_df[ID_COL].astype(str).tolist(),
+            index=0,
+            key="compare_molecule_a"
+        )
+
+    with compare_col2:
+        molecule_b = st.selectbox(
+            "Molecule B",
+            analysis_df[ID_COL].astype(str).tolist(),
+            index=min(1, len(analysis_df)-1),
+            key="compare_molecule_b"
+        )
+
+    row_a = analysis_df[
+        analysis_df[ID_COL].astype(str) == molecule_a
+    ].iloc[0]
+
+    row_b = analysis_df[
+        analysis_df[ID_COL].astype(str) == molecule_b
+    ].iloc[0]
+
+    col_a, col_b = st.columns(2)
+
+    def display_molecule_comparison(row, label):
+        st.markdown(f"### {label}: {row[ID_COL]}")
+
+        smiles = str(row.get("smiles", ""))
+        mol = Chem.MolFromSmiles(smiles)
+
+        if mol is not None:
+            st.image(
+                Draw.MolToImage(mol, size=(400, 300)),
+                caption=str(row[ID_COL])
+            )
+
+        st.metric(
+            "Measured log S",
+            f"{row[TARGET_COL]:.3f}"
+        )
+
+        st.metric(
+            "GNN predicted log S",
+            f"{row[PRED_COL]:.3f}"
+        )
+
+        st.metric(
+            "Absolute prediction error",
+            f"{row['absolute_error']:.3f}"
+        )
+
+        if ESOL_COL in row.index and pd.notna(row[ESOL_COL]):
+            st.metric(
+                "ESOL predicted log S",
+                f"{row[ESOL_COL]:.3f}"
+            )
+
+        comparison_properties = [
+            "Molecular Weight",
+            "Number of H-Bond Donors",
+            "Number of Rings",
+            "Number of Rotatable Bonds",
+            "Polar Surface Area"
+        ]
+
+        available = [
+            c for c in comparison_properties if c in row.index
+        ]
+
+        st.dataframe(
+            pd.DataFrame({
+                "Property": available,
+                "Value": [row[c] for c in available]
+            }),
+            hide_index=True,
+            use_container_width=True
+        )
+
+    with col_a:
+        display_molecule_comparison(row_a, "Molecule A")
+
+    with col_b:
+        display_molecule_comparison(row_b, "Molecule B")
+
+    # ---------------------------------------------------------
+    # Error-ranked test data
+    # ---------------------------------------------------------
+    st.divider()
+    st.subheader("Test molecules ranked by prediction error")
+
+    ranking_columns = [
+        ID_COL,
+        TARGET_COL,
+        PRED_COL,
+        "prediction_error",
+        "absolute_error",
+        MW_COL,
+        "Number of Rings",
+        "Number of H-Bond Donors",
+        "Polar Surface Area",
+        "smiles"
+    ]
+
+    ranking_columns = [
+        c for c in ranking_columns if c in analysis_df.columns
+    ]
+
+    ranked_df = analysis_df.sort_values(
+        "absolute_error", ascending=False
+    )
+
+    st.dataframe(
+        ranked_df[ranking_columns],
+        use_container_width=True,
+        hide_index=True
+    )
+
+else:
+    st.warning("No test molecules with valid prediction errors were found.")
+
 
 # # Predict for a molecule not in the dataset
 # st.header("Predict a New Molecule")
